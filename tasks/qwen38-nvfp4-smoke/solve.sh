@@ -101,6 +101,7 @@ cfg["micro_batch_size"] = 1
 cfg["gradient_accumulation_steps"] = 4
 cfg["sequence_len"] = 4096
 cfg["output_dir"] = "/workspace/outputs/lora"
+cfg["ple_cpu_offload"] = True
 cfg["saves_per_epoch"] = 1
 cfg["max_steps"] = 25
 cfg["logging_steps"] = 10
@@ -111,34 +112,40 @@ with open("/workspace/train.yaml", "w") as f:
 print(yaml.safe_dump(cfg, sort_keys=False))
 PYEOF
 
-# ---------- checkpoint watcher: upload adapter checkpoints to HF ----------
-if [ -n "${HF_TOKEN:-}" ]; then
+# ---------- checkpoint watcher: copy adapter checkpoints to Google Drive ----------
+# Auth comes from Harbor secrets, surfaced as env vars:
+#   GDRIVE_TOKEN (rclone token JSON), GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET
+# Scope is drive.file: the remote can only see files it creates itself.
+if [ -n "${GDRIVE_TOKEN:-}" ]; then
+  export RCLONE_CONFIG_GDRIVE_TYPE=drive
+  export RCLONE_CONFIG_GDRIVE_SCOPE=drive.file
+  export RCLONE_CONFIG_GDRIVE_TOKEN="$GDRIVE_TOKEN"
+  export RCLONE_CONFIG_GDRIVE_CLIENT_ID="${GDRIVE_CLIENT_ID:-}"
+  export RCLONE_CONFIG_GDRIVE_CLIENT_SECRET="${GDRIVE_CLIENT_SECRET:-}"
   (
     while true; do
       for d in /workspace/outputs/lora/checkpoint-*; do
         [ -d "$d" ] || continue
         marker="$d/.uploaded"
         [ -f "$marker" ] && continue
-        # only upload once the checkpoint looks complete (has adapter weights)
+        # only copy once the checkpoint looks complete (has adapter weights)
         if ls "$d"/adapter_model*.safetensors >/dev/null 2>&1; then
           sleep 20
-          python3 - "$d" << 'PYEOF' && touch "$marker"
-import sys
-from huggingface_hub import upload_folder
-upload_folder(folder_path=sys.argv[1],
-              repo_id="mjkmcjm/qwen38-flash-next-uncensored-lora",
-              path_in_repo="checkpoints/" + sys.argv[1].rstrip("/").split("/")[-1],
-              repo_type="model", commit_message="checkpoint upload")
-print("uploaded", sys.argv[1])
-PYEOF
+          if rclone copy "$d" "gdrive:qwen38-ft/checkpoints/$(basename "$d")" \
+               --transfers 4 --checkers 8 --retries 3 --stats-one-line; then
+            touch "$marker"
+            echo "drive upload done: $d"
+          else
+            echo "drive upload FAILED (will retry): $d"
+          fi
         fi
       done
       sleep 120
     done
   ) &
-  echo "checkpoint watcher started"
+  echo "checkpoint watcher started (Google Drive)"
 else
-  echo "WARNING: HF_TOKEN not set - checkpoints stay in sandbox only"
+  echo "WARNING: GDRIVE_TOKEN not set - checkpoints stay in sandbox only"
 fi
 
 # ---------- train ----------
@@ -147,16 +154,11 @@ axolotl train /workspace/train.yaml
 TRAIN_RC=$?
 echo "=== training exit rc=$TRAIN_RC $(date -u +%FT%TZ) ==="
 
-# final adapter upload (best effort)
-if [ -n "${HF_TOKEN:-}" ]; then
-  python3 - << 'PYEOF' || true
-from huggingface_hub import upload_folder
-upload_folder(folder_path="/workspace/outputs/lora",
-              repo_id="mjkmcjm/qwen38-flash-next-uncensored-lora",
-              path_in_repo="adapter-final",
-              repo_type="model", commit_message="final adapter")
-print("final adapter uploaded")
-PYEOF
+# final adapter upload to Drive (best effort)
+if [ -n "${GDRIVE_TOKEN:-}" ]; then
+  rclone copy /workspace/outputs/lora "gdrive:qwen38-ft/adapter-final" \
+    --transfers 4 --checkers 8 --retries 3 --stats-one-line || true
+  echo "final adapter copied to Drive"
 fi
 echo "=== solve.sh done ==="
 exit $TRAIN_RC
