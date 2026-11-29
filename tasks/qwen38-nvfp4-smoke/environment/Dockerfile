@@ -5,7 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip git curl ca-certificates \
+    python3 python3-pip git curl ca-certificates rclone \
     && rm -rf /var/lib/apt/lists/*
 
 # Versions proven by the KefkaFT run on this exact base model/architecture:
